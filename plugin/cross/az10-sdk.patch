@@ -1,0 +1,277 @@
+diff --git a/src/gpu/decode.c b/src/gpu/decode.c
+index 9554c97..0daa922 100644
+--- a/src/gpu/decode.c
++++ b/src/gpu/decode.c
+@@ -37,6 +37,15 @@ struct az10_gpu_decoder {
+   pl_tex old_matte;
+   uint32_t old_count;
+   uint32_t last_quant;
++  // Optional: compressed words are copied to GPU memory before the entropy
++  // pass, for devices whose mapped storage is across the bus.
++  bool vram_ok;
++  pl_buf vram[2];
++  unsigned vram_next;
++  // Planes for the next picture, written instead of the textures. See
++  // az10_gpu_set_planes.
++  pl_buf planes;
++  uint32_t plane_uv;  // first chroma vector
+ };
+ 
+ az10_gpu_decoder *az10_gpu_create(pl_gpu gpu, pl_log log) {
+@@ -62,6 +71,10 @@ az10_gpu_decoder *az10_gpu_create(pl_gpu gpu, pl_log log) {
+     return NULL;
+   }
+   c->direct_ok = c->az10_texel != NULL && c->native_dct;
++  const char *vram = getenv("AZ10_GPU_VRAM");
++  // Off by default: mapped storage already sits in GPU memory on a desktop
++  // GeForce, and an extra copy measured no gain there.
++  c->vram_ok = vram && !strcmp(vram, "1");
+   c->dp = pl_dispatch_create(log, gpu);
+   if (!c->dp) {
+     free(c);
+@@ -77,6 +90,7 @@ void az10_gpu_destroy(az10_gpu_decoder **decoder) {
+   pl_buf_destroy(c->gpu, &c->requests);
+   pl_buf_destroy(c->gpu, &c->az10_aux);
+   for (int i = 0; i < 4; ++i) pl_buf_destroy(c->gpu, &c->az10_upload[i]);
++  for (int i = 0; i < 2; ++i) pl_buf_destroy(c->gpu, &c->vram[i]);
+   pl_tex_destroy(c->gpu, &c->words);
+   pl_tex_destroy(c->gpu, &c->picture);
+   pl_tex_destroy(c->gpu, &c->chroma);
+@@ -94,6 +108,25 @@ void az10_gpu_invalidate(az10_gpu_decoder *c) {
+   c->old_count = 0;
+ }
+ 
++pl_dispatch az10_gpu_dispatch(az10_gpu_decoder *c) {
++  return c ? c->dp : NULL;
++}
++
++// Column-major 8x8 blocks: a transform lane owns one column of eight samples
++// and stores it with one write per channel instead of eight.
++size_t az10_gpu_planes_size(int w, int h, unsigned grid, size_t *chroma) {
++  if ((grid != 1 && grid != 2) || w <= 0 || h <= 0 || w > 65536 || h > 65536) return 0;
++  w = (w + 15) & ~15;
++  h = (h + 7) & ~7;
++  const size_t luma = (size_t) w * h * 2;
++  if (chroma) *chroma = luma;
++  return luma + (size_t) (grid == 2 ? w / 2 : w) * h * 4;
++}
++
++void az10_gpu_set_planes(az10_gpu_decoder *c, pl_buf planes) {
++  if (c) c->planes = planes;
++}
++
+ uint64_t az10_gpu_scratch_bytes(const az10_gpu_decoder *c) {
+   return c && c->az10_aux ? c->az10_aux->params.size + (c->requests ? c->requests->params.size : 0) : 0;
+ }
+@@ -106,6 +139,7 @@ struct az10_layout {
+   int w, h, cw, ch;
+   unsigned embedded_log;
+   uint32_t blocks, y_blocks, quant;
++  int picture_h;
+   bool v3, yuv, dct, packed, entropy;
+   pl_fmt main;
+   float sx, sy;
+@@ -146,7 +180,7 @@ static struct az10_layout az10_layout_of(const az10_gpu_decoder *c, const az10_g
+     if ((unsigned) h > c->gpu->limits.max_tex_2d_dim) h = rows;
+   }
+   return (struct az10_layout) {
+-      .w = w, .h = h,
++      .w = w, .h = h, .picture_h = f->height,
+       .cw = (f->width + sx) >> sx, .ch = (f->height + sy) >> sy,
+       .v3 = v3, .dct = packet[4] == 4,
+       .entropy = entropy, .embedded_log = embedded_log,
+@@ -535,7 +569,11 @@ static const char *kButterfly =
+     "#else\n"
+     "uint bx=gl_WorkGroupID.x*4u+(lane>>3u),by=gl_WorkGroupID.y;\n"
+     "uint b=min(bx,info.y-1u)+by*info.y;\n"
++    "#ifdef AZ_PLANES\n"
++    "bool skip=bx>=info.y;\n"
++    "#else\n"
+     "bool skip=bx>=uint(imageSize(az_out).x)/8u;\n"
++    "#endif\n"
+     "#ifdef AZ_VISIBLE\n"
+     "skip=skip||(az_visible.w!=0u && covered==0u);\n"
+     "#endif\n"
+@@ -665,6 +703,19 @@ static const char *kButterfly =
+     "  AZ_VEC o1=1703*f1-400*f3-2009*f5-1138*f7;\n"
+     "  AZ_VEC o2=1138*f1-2009*f3+400*f5+1703*f7;\n"
+     "  AZ_VEC o3=400*f1-1138*f3+1703*f5-2009*f7;\n"
++    "#ifdef AZ_PLANES\n"
++    "  uint at=az_dst.x+(by*info.y*8u+bx*8u+axis)*AZ_COLUMN;\n"
++    "  AZ_VEC p0=clamp((e0+o0)>>16,AZ_VEC(0),AZ_VEC(1023)),p1=clamp((e1+o1)>>16,AZ_VEC(0),AZ_VEC(1023));\n"
++    "  AZ_VEC p2=clamp((e2+o2)>>16,AZ_VEC(0),AZ_VEC(1023)),p3=clamp((e3+o3)>>16,AZ_VEC(0),AZ_VEC(1023));\n"
++    "  AZ_VEC p4=clamp((e3-o3)>>16,AZ_VEC(0),AZ_VEC(1023)),p5=clamp((e2-o2)>>16,AZ_VEC(0),AZ_VEC(1023));\n"
++    "  AZ_VEC p6=clamp((e1-o1)>>16,AZ_VEC(0),AZ_VEC(1023)),p7=clamp((e0-o0)>>16,AZ_VEC(0),AZ_VEC(1023));\n"
++    "#ifdef AZ_UV\n"
++    "  az_planes[at]=uvec4(p0.x|(p0.y<<16),p1.x|(p1.y<<16),p2.x|(p2.y<<16),p3.x|(p3.y<<16));\n"
++    "  az_planes[at+1u]=uvec4(p4.x|(p4.y<<16),p5.x|(p5.y<<16),p6.x|(p6.y<<16),p7.x|(p7.y<<16));\n"
++    "#else\n"
++    "  az_planes[at]=uvec4(p0|(p1<<16),p2|(p3<<16),p4|(p5<<16),p6|(p7<<16));\n"
++    "#endif\n"
++    "#else\n"
+     "  ivec2 pixel=ivec2(bx*8u+axis,by*8u);\n"
+     "  imageStore(az_out,pixel+ivec2(0,0),vec4(vec2(clamp((e0+o0)>>16,AZ_VEC(0),AZ_VEC(1023)))*(64.0/65535.0),0.0,1.0));\n"
+     "  imageStore(az_out,pixel+ivec2(0,1),vec4(vec2(clamp((e1+o1)>>16,AZ_VEC(0),AZ_VEC(1023)))*(64.0/65535.0),0.0,1.0));\n"
+@@ -674,12 +725,24 @@ static const char *kButterfly =
+     "  imageStore(az_out,pixel+ivec2(0,5),vec4(vec2(clamp((e2-o2)>>16,AZ_VEC(0),AZ_VEC(1023)))*(64.0/65535.0),0.0,1.0));\n"
+     "  imageStore(az_out,pixel+ivec2(0,6),vec4(vec2(clamp((e1-o1)>>16,AZ_VEC(0),AZ_VEC(1023)))*(64.0/65535.0),0.0,1.0));\n"
+     "  imageStore(az_out,pixel+ivec2(0,7),vec4(vec2(clamp((e0-o0)>>16,AZ_VEC(0),AZ_VEC(1023)))*(64.0/65535.0),0.0,1.0));\n"
++    "#endif\n"
+     "}\n"
+     "if(!skip&&dc_only){\n"
+     "  AZ_VEC h=(128+1448*dc)>>8;\n"
+     "  AZ_VEC code=clamp((32768+1448*h)>>16,AZ_VEC(0),AZ_VEC(1023));\n"
++    "#ifdef AZ_PLANES\n"
++    "  uint at=az_dst.x+(by*info.y*8u+bx*8u+axis)*AZ_COLUMN;\n"
++    "#ifdef AZ_UV\n"
++    "  uvec4 both=uvec4(code.x|(code.y<<16));\n"
++    "  az_planes[at]=both;\n"
++    "  az_planes[at+1u]=both;\n"
++    "#else\n"
++    "  az_planes[at]=uvec4(code|(code<<16));\n"
++    "#endif\n"
++    "#else\n"
+     "  vec4 pixel=vec4(vec2(code)*(64.0/65535.0),0.0,1.0);\n"
+     "  for(uint y=0u;y<8u;y++)imageStore(az_out,ivec2(bx*8u+axis,by*8u+y),pixel);\n"
++    "#endif\n"
+     "}\n";
+ 
+ #undef AZ_DCT_INVERSE
+@@ -1297,8 +1360,10 @@ static bool az10_entropy(az10_gpu_decoder *c, pl_tex words, const uint8_t *data,
+ // Full 8x8 tiles only. Partial tiles use the normal single-output kernel.
+ static bool az10_butterfly_impl(az10_gpu_decoder *c, pl_tex dst, const struct az10_layout *layout,
+                                 int pass, bool listed) {
+-  const int w = dst->params.w, h = dst->params.h;
+-  struct pl_buffer_var records = {0};
++  const bool planes = c->planes != NULL;
++  const int w = planes ? layout->w >> (pass == 2 ? (int) layout->sx : 0) : dst->params.w;
++  const int h = planes ? (layout->picture_h + 7) & ~7 : dst->params.h;
++  struct pl_buffer_var records = {0}, plane_var = {0};
+   // Only the internal direct compositor can consume partial color.
+   // Both sparse paths consume the same 32x16 regions after literal repair.
+   const bool mask = c->changing && c->composite && c->matte_words && c->track && !layout->sy;
+@@ -1307,6 +1372,15 @@ static bool az10_butterfly_impl(az10_gpu_decoder *c, pl_tex dst, const struct az
+     {.desc = {.name = "az_out", .type = PL_DESC_STORAGE_IMG, .access = PL_DESC_ACCESS_WRITEONLY},
+      .binding = {.object = dst}},
+   };
++  uint32_t plane_info[2] = {pass == 2 ? c->plane_uv : 0, 0};
++  if (planes) {
++    struct pl_var v = pl_var_uvec4("az_planes");
++    v.dim_a = (int) (c->planes->params.size / 16);
++    plane_var = (struct pl_buffer_var){.var = v, .layout = pl_std430_layout(0, &v)};
++    desc[1] = (struct pl_shader_desc) {
++      .desc = {.name = "az_out", .type = PL_DESC_BUF_STORAGE, .access = PL_DESC_ACCESS_WRITEONLY},
++      .binding = {.object = c->planes}, .buffer_vars = &plane_var, .num_buffer_vars = 1};
++  }
+   uint32_t info[4] = {layout->blocks, (unsigned) layout->w >> (3 + (pass == 2 ? (int) layout->sx : 0)),
+                       layout->y_blocks, layout->quant};
+   uint32_t mask_info[4] = {(uint32_t)layout->w, pass == 2 ? (uint32_t)layout->sx : 0u, c->matte_words, layout->sx == 0};
+@@ -1314,6 +1388,7 @@ static bool az10_butterfly_impl(az10_gpu_decoder *c, pl_tex dst, const struct az
+     {.var = pl_var_uvec4("az_native"), .data = info, .dynamic = true},
+     {.var = pl_var_uvec4("az_visible"), .data = mask_info, .dynamic = true},
+   };
++  if (planes) vars[1] = (struct pl_shader_var){.var = pl_var_uvec2("az_dst"), .data = plane_info, .dynamic = true};
+   if (listed) {
+     // Each workgroup transforms the top or bottom 32x8 half of one
+     // entry. The list lives in the current read-only compressed slot.
+@@ -1327,8 +1402,9 @@ static bool az10_butterfly_impl(az10_gpu_decoder *c, pl_tex dst, const struct az
+     .desc = {.name = "az_coverage", .type = PL_DESC_SAMPLED_TEX},
+     .binding = {.object = c->alpha_words, .sample_mode = PL_TEX_SAMPLE_NEAREST},
+   };
+-  char defines[384];
+-  snprintf(defines, sizeof(defines), "%s%s%s%s",
++  char defines[448];
++  snprintf(defines, sizeof(defines), "%s%s%s%s%s",
++           !planes ? "" : pass == 2 ? "#define AZ_PLANES\n#define AZ_COLUMN 2u\n" : "#define AZ_PLANES\n#define AZ_COLUMN 1u\n",
+            c->track && !c->changing ? "#define AZ_KEEP_OUTPUT\n" : "",
+            listed ? "#define AZ_BFLY\n#define AZ_PAIR_IDCT\n" :
+            mask ? "#define AZ_BFLY\n#define AZ_VISIBLE\n" : "#define AZ_BFLY\n",
+@@ -1343,7 +1419,7 @@ static bool az10_butterfly_impl(az10_gpu_decoder *c, pl_tex dst, const struct az
+           .prelude = defines, .header = kGpu2Header, .body = kButterfly,
+           .input = PL_SHADER_SIG_NONE, .output = PL_SHADER_SIG_NONE,
+           .descriptors = desc, .num_descriptors = mask ? 3 : 2,
+-          .variables = vars, .num_variables = mask ? 2 : 1,
++          .variables = vars, .num_variables = mask || planes ? 2 : 1,
+       })) {
+     pl_dispatch_abort(c->dp, &sh);
+     return false;
+@@ -1411,6 +1487,8 @@ static bool az10_pass_impl(az10_gpu_decoder *c, pl_tex words, pl_tex dst, const
+ }
+ 
+ static bool az10_pass(az10_gpu_decoder *c, pl_tex words, pl_tex dst, const struct az10_layout *layout, int pass) {
++  // Planes have a single writer. The caller falls back to textures.
++  if (c->planes) return az10_butterfly_impl(c, NULL, layout, pass, false);
+   if (layout->entropy && pass && c->native_dct) {
+     if (dst->params.storable && !(dst->params.w & 7) && !(dst->params.h & 7) &&
+         c->gpu->glsl.max_group_size[0] >= 32 && c->gpu->glsl.max_shmem_size >= 3072 &&
+@@ -1682,10 +1760,23 @@ static bool az10_render(az10_gpu_decoder *c, const az10_gpu_packet *input, az10_
+                      (unsigned) (f->width + 7) / 8 > c->gpu->limits.max_dispatch[0] ||
+                      (unsigned) (f->height + 7) / 8 > c->gpu->limits.max_dispatch[1])) return false;
+   if (layout.entropy && (c->gpu->glsl.max_shmem_size < 16384 || c->gpu->glsl.max_group_size[0] < 32)) return false;
++  if (c->planes) {
++    size_t uv = 0;
++    const size_t size = az10_gpu_planes_size(f->width, f->height, f->opaque_ref->data[24], &uv);
++    if (!size || composite || !layout.entropy || !layout.yuv || !c->native_dct || c->planes->params.size < size ||
++        !c->planes->params.storable || c->planes->params.size > c->gpu->limits.max_ssbo_size) return false;
++    c->plane_uv = (uint32_t) (uv / 16);
++    c->track = c->reuse = false;  // each picture has its own planes
++  }
+ 
+   pl_dispatch_reset_frame(c->dp);
+-  if (!az10_target(c, &c->picture, layout.main, f->width, f->height)) return false;
+-  if (layout.yuv) {
++  if (c->planes) {
++    pl_tex_destroy(c->gpu, &c->picture);
++    pl_tex_destroy(c->gpu, &c->chroma);
++  } else if (!az10_target(c, &c->picture, layout.main, f->width, f->height)) return false;
++  if (c->planes) {
++    // no textures
++  } else if (layout.yuv) {
+     if (!az10_target(c, &c->chroma, c->az10_uv, layout.cw, layout.ch)) return false;
+   } else {
+     pl_tex_destroy(c->gpu, &c->chroma);
+@@ -1779,6 +1870,17 @@ static bool az10_render(az10_gpu_decoder *c, const az10_gpu_packet *input, az10_
+   }
+   bool indexed = false;
+   // Offset zero selects the in-packet table. No extra rows or CPU expansion.
++  if (c->bitstream && c->vram_ok && !composite) {
++    pl_buf *fast = &c->vram[c->vram_next++ % 2];
++    if ((!*fast || (*fast)->params.size < bytes) &&
++        !pl_buf_recreate(c->gpu, fast, pl_buf_params(.size = c->bitstream->params.size, .storable = true,
++                         .format = c->az10_texel, .memory_type = PL_BUF_MEM_DEVICE))) {
++      c->vram_ok = false;
++    } else {
++      pl_buf_copy(c->gpu, *fast, 0, c->bitstream, 0, bytes);
++      c->bitstream = *fast;
++    }
++  }
+   if (layout.embedded_log && az10_index_shader(c)) {
+     unsigned log = layout.embedded_log;
+     unsigned count = (AV_RL32(data) + (1u << log) - 1) >> log;
+diff --git a/src/gpu/decode_internal.h b/src/gpu/decode_internal.h
+index 102e26a..0b080c7 100644
+--- a/src/gpu/decode_internal.h
++++ b/src/gpu/decode_internal.h
+@@ -35,3 +35,22 @@ uint64_t az10_gpu_sparse_frames(const az10_gpu_decoder *decoder);
+ extern "C"
+ #endif
+ pl_buf az10_gpu_stage_color(az10_gpu_decoder *decoder, const struct AVFrame *frame);
++
++// Planar output into a storage buffer of the host, for example one shared
++// with another API. For GPU2 4:4:4 and 4:2:2. Samples are 16-bit words
++// holding the 10-bit code. The planes are padded to widths W in steps of 16
++// (chroma W or W / 2) and heights in steps of 8. Sample (x, y) of a plane sits
++// at ((y / 8) * W + x) * 8 + y % 8. Chroma follows at byte offset *chroma and
++// holds Cb, Cr pairs in the same order. The next render leaves image.picture
++// and image.chroma empty. It returns false when this packet cannot take that
++// path. Pass NULL to return to textures.
++#ifdef __cplusplus
++extern "C" {
++#endif
++size_t az10_gpu_planes_size(int w, int h, unsigned grid, size_t *chroma);
++void az10_gpu_set_planes(az10_gpu_decoder *decoder, pl_buf planes);
++#include <libplacebo/dispatch.h>
++pl_dispatch az10_gpu_dispatch(az10_gpu_decoder *decoder);  // for profiling
++#ifdef __cplusplus
++}
++#endif

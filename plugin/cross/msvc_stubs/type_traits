@@ -1,0 +1,12 @@
+#pragma once
+namespace std {
+template <bool B, class T = void> struct enable_if {};
+template <class T> struct enable_if<true, T> { typedef T type; };
+template <bool B, class T = void> using enable_if_t = typename enable_if<B, T>::type;
+template <class T> struct underlying_type { typedef __underlying_type(T) type; };
+template <class T> using underlying_type_t = typename underlying_type<T>::type;
+template <class T, T V> struct integral_constant { static constexpr T value = V; };
+template <class T> struct is_enum : integral_constant<bool, __is_enum(T)> {};
+struct true_type : integral_constant<bool, true> {};
+struct false_type : integral_constant<bool, false> {};
+}

@@ -1,0 +1,83 @@
+diff --git a/src/glsl/meson.build b/src/glsl/meson.build
+index c9a8542..1923725 100644
+--- a/src/glsl/meson.build
++++ b/src/glsl/meson.build
+@@ -29,8 +29,12 @@ if glslang_req.auto() and shaderc.found()
+ 
+ elif not glslang_req.disabled()
+ 
++  vulkan_lib_dirs = []
++  if get_option('vulkan-sdk') != ''
++    vulkan_lib_dirs += [get_option('vulkan-sdk') / 'lib']
++  endif
+   glslang_deps = [
+-    cxx.find_library('glslang-default-resource-limits', required: false)
++    cxx.find_library('glslang-default-resource-limits', required: false, dirs: vulkan_lib_dirs)
+   ]
+ 
+   # meson doesn't respect generator expressions in INTERFACE_LINK_LIBRARIES
+@@ -59,7 +63,7 @@ elif not glslang_req.disabled()
+ 
+     # Glslang 15.0.0 moved some code around, add also linking to glslang, while
+     # this is not needed for older versions, it will still work.
+-    glslang_deps += cxx.find_library('glslang', required: required, static: static)
++    glslang_deps += cxx.find_library('glslang', required: required, static: static, dirs: vulkan_lib_dirs)
+ 
+     if static
+       glslang_deps += [
+diff --git a/src/vulkan/context.c b/src/vulkan/context.c
+index 8d9fc3d..4dd6222 100644
+--- a/src/vulkan/context.c
++++ b/src/vulkan/context.c
+@@ -1349,6 +1349,16 @@ static bool device_init(struct vk_ctx *vk, const struct pl_vulkan_params *params
+         qflags |= VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR;
+ #endif
+ 
++    // Applications that enable VK_KHR_global_priority get background queues,
++    // so another device in the same process is served first.
++    static const VkDeviceQueueGlobalPriorityCreateInfoKHR low_priority = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR,
++        .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
++    };
++    bool use_low_priority = false;
++    for (int i = 0; i < vk->exts.num; i++)
++        use_low_priority |= !strcmp(vk->exts.elem[i], VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
++
+     // Enable all queues at device creation time, to maximize compatibility
+     // with other API users (e.g. FFmpeg)
+     PL_ARRAY(VkDeviceQueueCreateInfo) qinfos = {0};
+@@ -1359,6 +1369,7 @@ static bool device_init(struct vk_ctx *vk, const struct pl_vulkan_params *params
+             continue;
+         PL_ARRAY_APPEND(tmp, qinfos, (VkDeviceQueueCreateInfo) {
+             .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++            .pNext = use_low_priority ? &low_priority : NULL,
+             .flags = qflags,
+             .queueFamilyIndex = i,
+             .queueCount = qfs[i].queueCount,
+diff --git a/src/vulkan/malloc.c b/src/vulkan/malloc.c
+index fc98a9a..fb9171d 100644
+--- a/src/vulkan/malloc.c
++++ b/src/vulkan/malloc.c
+@@ -39,9 +39,9 @@
+ 
+ // Controls the maximum page size. Any allocations above this threshold
+ // (absolute size or fraction of VRAM, whichever is higher) will be served by
+-// dedicated allocations. (Default: 64 MB or 1/16 of VRAM)
++// dedicated allocations. (Default: 64 MB or 1/128 of VRAM)
+ #define MAXIMUM_PAGE_SIZE_ABSOLUTE (1LLU << 26)
+-#define MAXIMUM_PAGE_SIZE_RELATIVE 16
++#define MAXIMUM_PAGE_SIZE_RELATIVE 128
+ 
+ // Controls the minimum slab size, to avoid excessive re-allocation of very
+ // small slabs. (Default: 256 KB)
+@@ -1036,7 +1036,9 @@ bool vk_malloc_slice(struct vk_malloc *ma, struct vk_memslice *out,
+     struct vk_slab *slab;
+     VkDeviceSize offset;
+ 
+-    if (params->ded_image || size > ma->maximum_page_size) {
++    // Shared memory never shares a slab. The other API maps the whole slab once
++    // for every buffer in it, and counts all of that against the GPU's memory.
++    if (params->ded_image || params->export_handle || size > ma->maximum_page_size) {
+         slab = slab_alloc(ma, params);
+         if (!slab)
+             return false;

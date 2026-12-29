@@ -1,0 +1,42 @@
+name: Report a problem
+description: Something in the plugin or the test kit does not work.
+title: "[Problem] "
+body:
+  - type: markdown
+    attributes:
+      value: This issue is public. Remove private file paths and client footage first.
+  - type: dropdown
+    id: part
+    attributes:
+      label: What is it about?
+      options:
+        - AZ10 Movie In (TOP)
+        - AZ10 Audio In (CHOP)
+        - Test kit
+        - Building from source
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Graphics card, driver, TouchDesigner build and Windows version
+      placeholder: RTX 4070, 621.47, 2025.33550, Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: node
+    attributes:
+      label: What the node says
+      description: Middle-click the AZ10 Movie In node and paste the text, or add a screenshot.
+  - type: input
+    id: movie
+    attributes:
+      label: Movie details, if it is about one movie
+      placeholder: 3840 x 2160, 60 fps, 4:4:4 with alpha

@@ -1,0 +1,165 @@
+name: Build and sign
+
+# Builds the plugin and test kit from source, signs them and makes the downloads.
+# It only runs by hand: Actions > Build and sign > Run workflow. With "draft" on, it
+# also makes a draft release for you to check. It never publishes one.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, for example 1.3.0-beta
+        type: string
+        required: true
+      draft:
+        description: Make a draft release (off = only build and sign)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then echo "::error::Use a version like 1.3.0-beta"; exit 1; fi
+
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy git patch cmake ninja-build meson nasm clang pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix zip
+
+      - name: Build
+        run: bash plugin/build-all.sh
+
+      - name: Library sources
+        run: |
+          mkdir -p out/unsigned out/sources
+          cp plugin/work/plugin/{AZ10MovieInTOP.dll,AZ10AudioInCHOP.dll,make_clips.exe} out/unsigned/
+          python3 tools/package.py sources out/sources
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: unsigned
+          path: out/unsigned
+          if-no-files-found: error
+          retention-days: 3
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: sources
+          path: out/sources
+          if-no-files-found: error
+          retention-days: 3
+
+  sign:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: signing
+    permissions:
+      contents: write  # the draft release
+      id-token: write  # GitHub's sign-in to Azure
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: unsigned
+          path: bin
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: sources
+          path: out
+
+      # Azure Artifact Signing. The five values are variables or secrets in this
+      # repository's "signing" environment. Nothing is packaged unsigned.
+      - name: Is signing set up?
+        shell: bash
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT || secrets.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT || secrets.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE || secrets.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          miss=
+          for n in AZURE_CLIENT_ID AZURE_TENANT_ID ARTIFACT_SIGNING_ENDPOINT ARTIFACT_SIGNING_ACCOUNT ARTIFACT_SIGNING_PROFILE; do
+            [ -n "${!n}" ] || miss="$miss $n"
+          done
+          if [ -n "$miss" ]; then echo "::error title=Signing::The signing environment lacks:$miss"; exit 1; fi
+
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign and check
+        shell: pwsh
+        env:
+          ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT || secrets.ARTIFACT_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT || secrets.ARTIFACT_SIGNING_ACCOUNT }}
+          PROFILE_NAME: ${{ vars.ARTIFACT_SIGNING_PROFILE || secrets.ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $t = "$env:RUNNER_TEMP\signing"
+          New-Item -ItemType Directory -Force -Path $t | Out-Null
+          Invoke-WebRequest https://dist.nuget.org/win-x86-commandline/latest/nuget.exe -OutFile "$t\nuget.exe"
+          foreach ($p in @('Microsoft.Windows.SDK.BuildTools', 'Microsoft.ArtifactSigning.Client')) {
+            & "$t\nuget.exe" install $p -x -OutputDirectory $t -NonInteractive | Out-Host
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Signing::Could not get $p"; exit 1 }
+          }
+          $tool = Get-ChildItem $t -Recurse -Filter signtool.exe | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          $dlib = Get-ChildItem $t -Recurse -Filter Azure.CodeSigning.Dlib.dll | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+          if (-not $tool -or -not $dlib) { Write-Host '::error title=Signing::No x64 signtool.exe or Azure.CodeSigning.Dlib.dll in the packages'; exit 1 }
+          # Sign in only the way azure/login did, through the Azure CLI.
+          $skip = @('EnvironmentCredential', 'WorkloadIdentityCredential', 'ManagedIdentityCredential', 'SharedTokenCacheCredential', 'VisualStudioCredential',
+                    'VisualStudioCodeCredential', 'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
+          @{ Endpoint = $env:ENDPOINT; CodeSigningAccountName = $env:ACCOUNT; CertificateProfileName = $env:PROFILE_NAME; ExcludeCredentials = $skip } |
+            ConvertTo-Json | Set-Content -Encoding utf8NoBOM "$t\metadata.json"
+          foreach ($n in @('AZ10MovieInTOP.dll', 'AZ10AudioInCHOP.dll', 'make_clips.exe')) {
+            & $tool.FullName sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /d 'AZ10 for TouchDesigner' /dlib $dlib.FullName /dmdf "$t\metadata.json" "bin\$n" | Out-Host
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Signing::$n could not be signed"; exit 1 }
+            $s = Get-AuthenticodeSignature "bin\$n"
+            if ($s.Status -ne 'Valid') { Write-Host "::error title=Signing::$n is not validly signed: $($s.Status)"; exit 1 }
+            Write-Host "$n signed by $($s.SignerCertificate.Subject)"
+          }
+
+      - name: The signed files still run
+        shell: pwsh
+        run: |
+          & bin\make_clips.exe --size 640x360 --no-speed --out "$env:RUNNER_TEMP\clips" | Out-Host
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$env:RUNNER_TEMP\clips\clips.json")) { Write-Host '::error::make_clips.exe failed'; exit 1 }
+
+      - name: Package
+        shell: bash
+        run: |
+          python tools/package.py downloads bin "$VERSION" out
+          python tools/package.py checksums out
+          cat out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: downloads
+          path: out
+          if-no-files-found: error
+
+      - name: Draft release
+        if: inputs.draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$VERSION" out/* --draft --prerelease --target "$GITHUB_SHA" --title "AZ10 for TouchDesigner $VERSION" --notes-file docs/Release-notes.md

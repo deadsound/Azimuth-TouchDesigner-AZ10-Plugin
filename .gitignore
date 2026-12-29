@@ -1,0 +1,6 @@
+plugin/work/
+compare/Plugins/
+compare/tools/*.exe
+compare/clips/
+compare/results/
+__pycache__/

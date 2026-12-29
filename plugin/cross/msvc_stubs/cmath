@@ -1,0 +1,6 @@
+#pragma once
+extern "C" { double sqrt(double); double pow(double, double); double fabs(double); double sin(double); double cos(double); }
+static inline float sqrtf(float x) { return (float) sqrt(x); }
+static inline float powf(float x, float y) { return (float) pow(x, y); }
+static inline float fabsf(float x) { return (float) fabs(x); }
+namespace std { using ::sqrt; using ::pow; }

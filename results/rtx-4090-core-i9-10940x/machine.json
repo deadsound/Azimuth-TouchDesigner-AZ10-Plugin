@@ -1,0 +1,18 @@
+{
+ "cpu": "Intel(R) Core(TM) i9-10940X CPU @ 3.30GHz",
+ "threads": 28,
+ "ram_gb": 64,
+ "windows": "Windows-10-10.0.26200-SP0",
+ "touchdesigner": "2025.33550",
+ "gpu": "NVIDIA GeForce RTX 4090, 621.47",
+ "gpu_mb": 24564.0,
+ "mains": true,
+ "date": "2026-12-28 12:26",
+ "displays": [
+  {
+   "name": "HP 22cwa",
+   "hz": 60.0,
+   "here": true
+  }
+ ]
+}

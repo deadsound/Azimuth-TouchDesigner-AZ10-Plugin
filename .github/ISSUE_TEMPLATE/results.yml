@@ -1,0 +1,49 @@
+name: Share test results
+description: Send what the test kit measured on your computer.
+title: "[Results] graphics card, processor"
+labels: ["results"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. Results are welcome whichever codec does better.
+        This issue is public. `results_to_share.zip` leaves out your computer's name, the log and all file paths.
+  - type: textarea
+    id: file
+    attributes:
+      label: results_to_share.zip
+      description: Drag the file here. It is in the kit's folder, under results and your computer's name.
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary (optional)
+      description: The ZIP holds summary.md. Paste it here to show your table in the issue.
+  - type: dropdown
+    id: busy
+    attributes:
+      label: Was anything else running?
+      options:
+        - Nothing else
+        - Yes, small things in the background
+        - Yes, something heavy
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: drive
+    attributes:
+      label: Which drive was the kit on?
+      options:
+        - Internal NVMe drive
+        - Internal SATA drive
+        - External drive, USB or Thunderbolt
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything unusual?
+      placeholder: A dock, an external monitor, frame skips you could see, or a message from TouchDesigner
