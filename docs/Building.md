@@ -43,5 +43,6 @@ To run the test kit from the source, put `AZ10MovieInTOP.dll` in `compare/Plugin
 
 `.github/workflows/release.yml` builds everything from this repository on GitHub's own
 machines, signs the two DLLs and `make_clips.exe`, and makes the downloads. It refuses to
-package anything that is not validly signed. The published files therefore differ from your
+package anything that is not validly signed. After testing, `draft.yml` turns those same
+files into a release. The published files therefore differ from your
 own build by their signature.

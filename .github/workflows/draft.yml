@@ -1,0 +1,57 @@
+name: Draft release
+
+# Makes a draft release from the files of a finished "Build and sign" run, unchanged,
+# so what is published is what was tested. It never publishes: that is done by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Number of the tested run, from the end of its web address
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.run }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check the run
+        id: run
+        run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "::error::Give the number of a run"; exit 1; }
+          read -r path result branch sha < <(gh api "repos/$REPO/actions/runs/$RUN" --jq '[.path,.conclusion,.head_branch,.head_sha]|join(" ")')
+          if [ "$path" != .github/workflows/release.yml ] || [ "$result" != success ] || [ "$branch" != main ]; then
+            echo "::error::Run $RUN is not a finished Build and sign run on main ($path, $result, $branch)"; exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: downloads
+          path: out
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Make the draft
+        env:
+          SHA: ${{ steps.run.outputs.sha }}
+        run: |
+          (cd out && sha256sum -c SHA256SUMS.txt)
+          version=$(ls out | sed -n 's/^AZ10-TouchDesigner-Plugin-\(.*\)-Windows-x64\.zip$/\1/p')
+          [ -n "$version" ] || { echo "::error::No plugin ZIP in that run"; exit 1; }
+          # The tag goes on the commit that the files were built from.
+          gh release create "v$version" out/* --repo "$REPO" --draft --prerelease --target "$SHA" \
+            --title "AZ10 for TouchDesigner $version" --notes-file docs/Release-notes.md

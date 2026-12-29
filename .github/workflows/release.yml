@@ -1,8 +1,8 @@
 name: Build and sign
 
 # Builds the plugin and test kit from source, signs them and makes the downloads.
-# It only runs by hand: Actions > Build and sign > Run workflow. With "draft" on, it
-# also makes a draft release for you to check. It never publishes one.
+# It only runs by hand: Actions > Build and sign > Run workflow. Test what it makes,
+# then turn those same files into a release with the "Draft release" workflow.
 
 on:
   workflow_dispatch:
@@ -11,10 +11,6 @@ on:
         description: Version, for example 1.3.0-beta
         type: string
         required: true
-      draft:
-        description: Make a draft release (off = only build and sign)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -68,7 +64,7 @@ jobs:
     timeout-minutes: 30
     environment: signing
     permissions:
-      contents: write  # the draft release
+      contents: read
       id-token: write  # GitHub's sign-in to Azure
     env:
       VERSION: ${{ inputs.version }}
@@ -167,10 +163,3 @@ jobs:
           name: downloads
           path: out
           if-no-files-found: error
-
-      - name: Draft release
-        if: inputs.draft
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "v$VERSION" out/* --draft --prerelease --target "$GITHUB_SHA" --title "AZ10 for TouchDesigner $VERSION" --notes-file docs/Release-notes.md
