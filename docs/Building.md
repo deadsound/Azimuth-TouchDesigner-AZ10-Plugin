@@ -5,7 +5,7 @@ It downloads the exact library versions we used, so it needs an internet connect
 first time.
 
 ```sh
-sudo apt install git patch cmake ninja-build meson nasm clang pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix
+sudo apt install git patch cmake ninja-build meson nasm clang llvm pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix
 git clone https://github.com/deadsound/Azimuth-TouchDesigner-AZ10-Plugin
 cd Azimuth-TouchDesigner-AZ10-Plugin/plugin
 ./build-all.sh

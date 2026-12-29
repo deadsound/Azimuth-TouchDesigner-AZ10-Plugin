@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds AZ10MovieInTOP.dll and AZ10AudioInCHOP.dll from nothing on Ubuntu 24.04 (WSL works).
-#   sudo apt install git patch cmake ninja-build meson nasm clang pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix
+#   sudo apt install git patch cmake ninja-build meson nasm clang llvm pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix
 #   ./build-all.sh
 # The DLLs, and the test kit's make_clips.exe, end up in work/plugin.
 set -euo pipefail

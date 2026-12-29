@@ -37,7 +37,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy git patch cmake ninja-build meson nasm clang pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix zip
+          sudo apt-get install -qy git patch cmake ninja-build meson nasm clang llvm pkg-config python3-jinja2 g++-mingw-w64-x86-64-posix zip
 
       - name: Build
         run: bash plugin/build-all.sh
